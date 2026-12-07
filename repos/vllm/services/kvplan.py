@@ -68,11 +68,21 @@ def gpu(worker):
     return p.name, int(p.total_memory)
 
 
+def config_hash(cfg):
+    """Config hash across vLLM versions: `compute_hash` (<= 0.33), else a digest of
+    `compile_factors()` (0.34+ removed `compute_hash`)."""
+    fn = getattr(cfg, "compute_hash", None)
+    if callable(fn):
+        return fn()
+    import hashlib
+    return hashlib.sha256(repr(cfg.compile_factors()).encode()).hexdigest()
+
+
 def ident(worker):
     import vllm
     cfg = worker.vllm_config
     name, total = gpu(worker)
-    return {"vllm": vllm.__version__, "config": cfg.compute_hash(),
+    return {"vllm": vllm.__version__, "config": config_hash(cfg),
             "load_format": str(cfg.load_config.load_format),
             "rank": worker.rank, "world_size": worker.parallel_config.world_size,
             "gpu": name, "gpu_total": total, "requested": int(worker.requested_memory),
