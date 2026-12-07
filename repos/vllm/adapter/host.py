@@ -212,10 +212,29 @@ class WorkerGroup(C.Participant):
     del _m
 
 
+def dp_index(core):
+    """This engine core's DP rank. Non-MoE DP ranks are reconfigured as independent engines
+    (data_parallel_size 1, rank 0), so `data_parallel_index` is the only field that still
+    holds the real rank there."""
+    cfg = getattr(core, "vllm_config", None) or getattr(
+        getattr(core, "model_executor", None), "vllm_config", None)
+    pc = getattr(cfg, "parallel_config", None)
+    idx = getattr(pc, "data_parallel_index", None)
+    if idx is None:
+        idx = getattr(pc, "data_parallel_rank", 0)
+    return int(idx or 0)
+
+
+def dp_root(root, index):
+    """Channel folder of DP rank `index`: rank 0 keeps `root`, rank k uses `root/dp<k>`."""
+    return root if not index else os.path.join(root, f"dp{index}")
+
+
 def parallel(core):
-    """{"world", "dp", "dp_rank", "expected", "note"} from the engine's parallel config: the
-    worker ranks this engine core's collective_rpc reaches (TP x PP) and, at data parallel >1,
-    the other DP groups as `dp<d>`, which this host cannot reach. No config: no expectation."""
+    """{"world", "dp", "dp_rank", "expected", "note"} from the engine's parallel config. Every
+    DP rank runs its own host on its own channel folder (`dp_root`) and reaches only its own
+    worker ranks (TP x PP). A transaction on one host changes one DP rank only: the fan-out
+    client (adapter/dp_client.py) sends it to every rank inside one engine pause."""
     cfg = getattr(core, "vllm_config", None) or getattr(
         getattr(core, "model_executor", None), "vllm_config", None)
     pc = getattr(cfg, "parallel_config", None)
@@ -223,12 +242,11 @@ def parallel(core):
         return {"world": None, "dp": None, "dp_rank": None, "expected": None, "note": None}
     world = int(getattr(pc, "world_size", 1) or 1)
     dp = int(getattr(pc, "data_parallel_size", 1) or 1)
-    rank = int(getattr(pc, "data_parallel_rank", 0) or 0)
-    expected = list(range(world)) + [f"dp{d}" for d in range(dp) if d != rank]
-    note = None if dp == 1 else (
-        f"data parallel {dp}: this host (DP rank {rank}) reaches only its own group's "
-        f"{world} worker(s); the other groups are not participants, so transactions are "
-        "refused (participant_missing). DP>1 is not supported by the adapter yet")
+    rank = dp_index(core)
+    expected = list(range(world))
+    note = None if dp == 1 and rank == 0 else (
+        f"data parallel: this host serves DP rank {rank} only ({world} worker(s)); use "
+        "adapter.dp_client to change every rank together")
     return {"world": world, "dp": dp, "dp_rank": rank, "expected": expected, "note": note}
 
 
@@ -436,6 +454,16 @@ class Host:
                 "max_s": round(max(d), 6)}
 
     # -- control channel -----------------------------------------------------------------
+    def _in_dp_group(self):
+        """True when other DP ranks exist: MoE DP reports its size; independent (non-MoE) DP
+        ranks report size 1, so a sibling `dp<k>` channel folder is the sign there."""
+        if (self.dp.get("dp") or 1) > 1 or (self.dp.get("dp_rank") or 0) > 0:
+            return True
+        try:
+            return any(n.startswith("dp") and n[2:].isdigit() for n in os.listdir(self.root))
+        except OSError:
+            return False
+
     def _op(self, op, cmd):
         simple = {
             "txn": lambda: self.co.run(cmd["plan"], edit_time=cmd.get("edit_time"), baseline_restart=cmd.get("baseline_restart")),
@@ -448,6 +476,13 @@ class Host:
             "graphs": lambda: F.ok(workers=self.workers.graphs()),
             "ping": lambda: F.ok(pid=os.getpid(), poison=self.co.poison, parallel=self.dp),
         }
+        if op in ("txn", "undo", "recapture_extend", "r1_extend") and not cmd.get("dp_fanout") \
+                and self._in_dp_group():
+            return F.not_ok(
+                f"{op}: this engine runs data parallel and this host serves DP rank "
+                f"{self.dp['dp_rank']} only; a change here would leave the other ranks on old "
+                "code. Send it with adapter.dp_client (all ranks, inside one engine pause)",
+                codes=["dp_fanout_required"], parallel=self.dp)
         if op in simple:
             return simple[op]()
         if op == "pstatus":
@@ -548,12 +583,9 @@ def _after_step(core, step_start, _result):
 
 def _on_loop_start(core):
     root = DIR or os.environ.get("RSIPOD_KERNEL_DIR")
-    pc = getattr(getattr(core, "vllm_config", None), "parallel_config", None)
-    if root and not _HOST and int(getattr(pc, "data_parallel_rank", 0) or 0) != 0:
-        print(f"{TAG}: DP rank {pc.data_parallel_rank}: no host (DP rank 0 serves the "
-              "channel)", file=sys.stderr, flush=True)
-        return None
     if root and not _HOST:
+        root = dp_root(root, dp_index(core))
+        os.makedirs(root, exist_ok=True)
         h = Host(core, root)
         _HOST.append(h)
         return (h.root, h.handle, 0.01)

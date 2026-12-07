@@ -217,6 +217,28 @@ def _patch_core(mod) -> None:
     P._handle_client_request = _handle_client_request
     P._process_engine_step = _process_engine_step
     P.run_busy_loop = run_busy_loop
+    # Subclasses with their own busy loop (DPEngineCoreProc, MoE data parallel) never
+    # reach the wrapper above, so the control channel would not start on them. Wrap each.
+    for sub_name in ("DPEngineCoreProc",):
+        sub = getattr(mod, sub_name, None)
+        if sub is None or "run_busy_loop" not in sub.__dict__:
+            continue
+
+        def _sub_loop(self, _orig=sub.__dict__["run_busy_loop"]):
+            specs = []
+            for plugin in list(_PLUGINS.values()):
+                channel = plugin.on_loop_start(self)
+                if channel is not None:
+                    specs.append((plugin.name, *channel))
+            mux = _ChannelMux(specs)
+            self._rsipod_channel_mux = mux
+            mux.start()
+            try:
+                return _orig(self)
+            finally:
+                mux.stop()
+
+        sub.run_busy_loop = _sub_loop
     P._rsipod_core_hook = True
     _notify_patch(P)
 
