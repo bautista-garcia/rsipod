@@ -209,23 +209,32 @@ class TransactionTest(unittest.TestCase):
         self.assertEqual((r["outcome"], [ran(n) for n in names]),
                          ("rolled_back", ["base", "base"]))
 
-    def test_a_missing_rank_or_dp_group_refuses_the_transaction(self):
+    def test_a_dp_rank_serves_itself_and_a_missing_rank_refuses_the_transaction(self):
         """Input: (a) the parallel config says TP 2 x DP 2 (this is DP rank 0); (b) DP 1, but
-        the executor drops rank 1's reply. Expected: (a) parallel() expects 0, 1 and "dp1"
-        and says DP>1 is not supported; the transaction aborts with a blocking, not
-        overridable participant_missing naming dp1; (b) aborts naming rank 1. Neither rank
-        runs the edit. Pain point: at DP>1 only DP group 0 replied, and witness, receipt and
-        undo covered 1 of 4 groups with no word. Not: a real DP launch."""
+        the executor drops rank 1's reply. Expected: (a) parallel() expects this DP rank's own
+        workers 0 and 1 only and names adapter.dp_client; a transaction sent to this host alone
+        is refused (dp_fanout_required) and no rank runs the edit; the same transaction marked
+        `dp_fanout` (what dp_client sends to every DP rank inside one engine pause) commits;
+        rank k's channel folder is <root>/dp<k>, also for an independent (non-MoE) DP rank that
+        reports size 1 and only keeps its rank in data_parallel_index; (b) aborts naming rank 1.
+        Pain point: at DP>1 a change on one host left the other DP ranks on old code with no
+        word. Not: a real DP launch."""
         pc = NS(world_size=2, data_parallel_size=2, data_parallel_rank=0)
         d = H.parallel(NS(vllm_config=NS(parallel_config=pc)))
-        self.assertEqual(d["expected"], [0, 1, "dp1"])
-        self.assertIn("not supported", d["note"])
+        self.assertEqual(d["expected"], [0, 1])
+        self.assertIn("dp_client", d["note"])
+        solo = NS(vllm_config=NS(parallel_config=NS(
+            world_size=1, data_parallel_size=1, data_parallel_rank=0, data_parallel_index=3)))
+        self.assertEqual((H.dp_index(solo), H.dp_root("/k", 0), H.dp_root("/k", 3)),
+                         (3, "/k", os.path.join("/k", "dp3")))
         h, names, _ = make_host(self, "dp")
-        h.workers.expected = d["expected"]
+        h.dp = d
         r = h.handle({"op": "txn", "plan": plan("dp", accept="all")})
-        fs = [f for f in r["receipt"]["findings"] if f["check"] == "participant_missing"]
-        self.assertEqual((r["outcome"], fs[0]["missing"], fs[0]["overridable"]),
-                         ("aborted", ["dp1"], False))
+        self.assertEqual((r["ok"], r["codes"], [ran(n) for n in names]),
+                         (False, ["dp_fanout_required"], ["base", "base"]))
+        r = h.handle({"op": "txn", "plan": plan("dp", accept="all"), "dp_fanout": True})
+        self.assertEqual(r["outcome"], "committed")
+        self.assertTrue(h.handle({"op": "undo", "txn": "dp", "dp_fanout": True})["ok"])
         h2, names2, _ = make_host(self, "drop")
         h2.workers.expected = [0, 1]
         ex = h2.core.model_executor
