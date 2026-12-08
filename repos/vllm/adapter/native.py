@@ -158,7 +158,7 @@ def spec_key(spec: dict) -> str:
         "sources": sources,
         "edits": edits,
         "ops": spec.get("ops") or {},
-        "headers": list(spec.get("headers") or ["csrc/libtorch_stable/ops.h"]),
+        "headers": list(spec.get("headers") or [_default_ops_header(csrc_root)]),
         "stable": bool(spec.get("stable", True)),
         "split_compile": int(spec.get("split_compile", 16)),
         "threads": int(spec.get("threads", 16)),
@@ -167,6 +167,15 @@ def spec_key(spec: dict) -> str:
     }
     raw = json.dumps(payload, sort_keys=True, ensure_ascii=True).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()[:12]
+
+
+def _default_ops_header(csrc_root: str) -> str:
+    """The header that declares vLLM's ops: `csrc/libtorch_stable/ops.h` up to vLLM 0.33,
+    `csrc/ops.h` from 0.34 (the stable-ABI sources moved to the top of csrc)."""
+    if csrc_root and not os.path.isfile(os.path.join(csrc_root, "libtorch_stable", "ops.h")) \
+            and os.path.isfile(os.path.join(csrc_root, "ops.h")):
+        return "csrc/ops.h"
+    return "csrc/libtorch_stable/ops.h"
 
 
 def generate_registration(key: str, ops: dict, headers=None, stable: bool = True) -> str:
@@ -495,7 +504,8 @@ def build_native(spec: dict) -> dict:
             reg_name = "reg.cpp" if gxx else "reg.cu"
             stable = bool(spec.get("stable", True))
             with open(os.path.join(stage_dir, reg_name), "w", encoding="utf-8") as fh:
-                fh.write(generate_registration(key, ops, spec.get("headers"), stable))
+                fh.write(generate_registration(
+                    key, ops, spec.get("headers") or [_default_ops_header(spec.get("csrc_root"))], stable))
 
             common_flags = [
                 "-std=c++20", "-DNDEBUG", "-DUSE_CUDA", "-DENABLE_FP8",

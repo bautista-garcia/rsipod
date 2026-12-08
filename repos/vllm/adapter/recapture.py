@@ -194,10 +194,17 @@ class _V2KeySet(set):
 
     def _sync(self):
         keys = self._mgr._rsipod_r1_keys
+        live = lambda d: d.cg_mode not in keys or d in keys[d.cg_mode]  # noqa: E731
         for k, descs in self._mgr._rsipod_orig_candidates.items():
-            self._mgr._candidates[k] = [
-                d for d in descs if d.cg_mode not in keys or d in keys[d.cg_mode]
-            ]
+            self._mgr._candidates[k] = [d for d in descs if live(d)]
+        # vLLM 0.34: uniform decode batches dispatch through `_decode_descs` (a table indexed
+        # by request count: entry n is the smallest graph that takes n requests). Rebuild each
+        # table from the descriptors that are live, the way `_init_candidates` builds it.
+        for k, descs in getattr(self._mgr, "_rsipod_orig_decode", {}).items():
+            table = []
+            for d in sorted({x for x in descs if live(x)}, key=lambda x: x.num_tokens):
+                table.extend([d] * (d.num_reqs + 1 - len(table)))
+            self._mgr._decode_descs[k] = table
 
     def add(self, elem): super().add(elem); self._sync()
     def discard(self, elem): super().discard(elem); self._sync()
@@ -238,14 +245,16 @@ def _vllm_v2_engine(runner, mgr, kinds, torch_mod, set_capturing, parallel_state
 
     if not hasattr(mgr, "_rsipod_r1_keys"):
         mgr._rsipod_orig_candidates = {k: list(v) for k, v in mgr._candidates.items()}
+        mgr._rsipod_orig_decode = {k: list(v) for k, v in (getattr(mgr, "_decode_descs", None) or {}).items()}
         by_mode = {}
-        for descs in mgr._rsipod_orig_candidates.values():
+        for descs in [*mgr._rsipod_orig_candidates.values(), *mgr._rsipod_orig_decode.values()]:
             for d in descs:
                 if name(d.cg_mode) != "NONE":
                     by_mode.setdefault(d.cg_mode, set()).add(d)
         mgr._rsipod_r1_keys = {m: _V2KeySet(mgr, m, ds) for m, ds in by_mode.items()}
     r1_keys = mgr._rsipod_r1_keys
-    if not any(r1_keys.values()) and not any(mgr._rsipod_orig_candidates.values()):
+    if not any(r1_keys.values()) and not any(mgr._rsipod_orig_candidates.values()) \
+            and not any(mgr._rsipod_orig_decode.values()):
         return None
     full_mode = next((m for m in r1_keys if name(m) == "FULL"), None)
     full_wrapper = _V2FullWrapper(mgr, full_mode) if full_mode is not None else None
@@ -263,12 +272,17 @@ def _vllm_v2_engine(runner, mgr, kinds, torch_mod, set_capturing, parallel_state
             pcp = getattr(runner, "pcp_manager", None)
             bufs = pcp.input_buffers if pcp is not None else runner.input_buffers
             lora_cfg = getattr(runner, "lora_config", None)
+            import inspect
+            kwargs = {
+                "pcp_manager": pcp, "has_lora": lora_cfg is not None,
+                "use_aux_hidden_state_outputs": getattr(runner, "use_aux_hidden_state_outputs", False),
+                "lora_capture_hook": lora_hook(lora_cfg, runner)}
+            # the keyword set differs by vLLM version (0.34 dropped `has_lora`): pass what it takes
+            accepted = inspect.signature(mgr.capture).parameters
             mgr.capture(
                 runner.model, runner.model_state, bufs, runner.intermediate_tensors,
                 runner.block_tables, runner.attn_groups, runner.kv_cache_config,
-                pcp_manager=pcp, has_lora=lora_cfg is not None,
-                use_aux_hidden_state_outputs=getattr(runner, "use_aux_hidden_state_outputs", False),
-                lora_capture_hook=lora_hook(lora_cfg, runner))
+                **{k: v for k, v in kwargs.items() if k in accepted})
             _cuda_sync(torch_mod, runner.device)
         finally:
             mgr._capture_descs = orig
@@ -311,7 +325,13 @@ def vllm_engine(worker):
     """The Engine of a vLLM V1 or V2 GPU worker (None when it runs no graphs)."""
     import torch
     from vllm.compilation.cuda_graph import CUDAGraphWrapper
-    from vllm.compilation.monitor import set_cudagraph_capturing_enabled
+    try:
+        from vllm.compilation.monitor import set_cudagraph_capturing_enabled
+    except ImportError:
+        # vLLM 0.34 removed the global capture switch: a wrapper captures a missing entry
+        # whenever it is called, so there is nothing to enable.
+        def set_cudagraph_capturing_enabled(_enabled):
+            return None
     from vllm.distributed import parallel_state
     kinds = [CUDAGraphWrapper]
     try:
