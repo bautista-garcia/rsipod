@@ -96,3 +96,18 @@ def test_the_new_fields_are_in_the_in_process_tier():
         assert name in vllm_args.IN_PROCESS_INSTANT_FIELDS and name in vllm_args.FIELDS
     assert live_reconfig.check_values({"long_prefill_token_threshold": 0, "scheduler_reserve_full_isl": True,
                                        "cache_aware_admission_threshold": 0.5, "prefill_schedule_interval": 1}, {}) == []
+
+
+def test_a_lower_max_num_seqs_also_lowers_the_admission_cap():
+    """Input: an engine with max_num_seqs 64 and vLLM's separate admission cap at 64. Action:
+    set max_num_seqs to 20, then back to 64, then the cap alone to 32, then max_num_seqs 16.
+    Expect: the cap is never above the max_num_seqs target (20, 64, 32, 16). Before: the cap
+    stayed at 64, vLLM admitted 64 requests and its assert len(running) <= max_num_running_reqs
+    stopped the engine under load (seen on a decode engine with 80 open streams)."""
+    agent, core = _agent()
+    s = core.scheduler
+    assert agent.apply({"max_num_seqs": 20})["ok"] and (s.max_num_running_reqs, s.max_num_active_reqs) == (20, 20)
+    assert agent.apply({"max_num_seqs": 64})["ok"] and (s.max_num_running_reqs, s.max_num_active_reqs) == (64, 64)
+    assert agent.apply({"max_num_active_seqs": 32})["ok"] and s.max_num_active_reqs == 32
+    assert agent.apply({"max_num_seqs": 16})["ok"] and s.max_num_active_reqs == 16
+    assert agent.apply({"max_num_seqs": 64})["ok"] and s.max_num_active_reqs == 32

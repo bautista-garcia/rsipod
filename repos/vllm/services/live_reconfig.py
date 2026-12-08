@@ -21,7 +21,10 @@ Two halves, one file:
 
 What can be changed live (LIVE_FIELDS), and only within what the engine was built for:
 - `max_num_seqs` -> `scheduler.max_num_running_reqs`, 1 <= value <= the boot value (the
-  model runner's input batch and CUDA graphs are sized by the boot value).
+  model runner's input batch and CUDA graphs are sized by the boot value). Where vLLM has a
+  separate admission cap (`max_num_active_reqs`), it is held at min(its own value, the target):
+  vLLM admits up to that cap and then asserts `len(running) <= max_num_running_reqs`, so a
+  lower max_num_seqs alone stopped the engine under load.
 - `max_num_batched_tokens` -> `scheduler.max_num_scheduled_tokens`, value <= the boot value
   (runner buffers are sized by it); below max_model_len only with chunked prefill on.
 - `scheduling_policy` rebuilds both waiting queues for fcfs or priority.
@@ -200,6 +203,9 @@ class Agent:
         }
         self.boot["sched"] = {n: self._get(n) for n in SCHED_FIELDS if self._owner(n) is not None}
         self.target_seqs = self.boot["max_num_seqs"]
+        # vLLM builds with a separate admission cap (max_num_active_reqs) admit up to it and then
+        # assert len(running) <= max_num_running_reqs: the cap must never be above the target
+        self.active_cap = self.boot["sched"].get("max_num_active_seqs")
         self.steps = 0
         self.lock = threading.Lock()
 
@@ -275,11 +281,17 @@ class Agent:
         if "max_num_batched_tokens" in values:
             s.max_num_scheduled_tokens = int(values["max_num_batched_tokens"])
         for name in values:
-            if name in SCHED_FIELDS:
+            if name in SCHED_FIELDS and name != "max_num_active_seqs":
                 self._set(name, values[name])
+        if "max_num_active_seqs" in values:
+            self.active_cap = int(values["max_num_active_seqs"])
         if "max_num_seqs" in values:
             self.target_seqs = int(values["max_num_seqs"])
             s.max_num_running_reqs = max(self.target_seqs, len(s.running))
+        if self.active_cap is not None:
+            # admission stops at the lower of the two, so `running` drains to the target and
+            # vLLM's assert (len(running) <= max_num_running_reqs) holds under load
+            self._set("max_num_active_seqs", min(self.active_cap, self.target_seqs))
         after = self.scheduler_view()
         return {"ok": True, "applied": dict(values), "before": before, "after": after,
                 "draining": after["max_num_running_reqs"] != after["target_max_num_seqs"],
