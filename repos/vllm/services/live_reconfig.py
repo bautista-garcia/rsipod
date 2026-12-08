@@ -223,23 +223,25 @@ def _before_step(core, hold):
 
 
 def _on_loop_start(core):
+    """One agent per engine core. At data parallel > 1 every DP rank has its own scheduler, so
+    every rank runs an agent on its own folder (`core_hook.dp_root`); `request` fans out."""
     root = os.environ.get(ENV)
     pc = getattr(getattr(core, "vllm_config", None), "parallel_config", None)
     dp_size = int(getattr(pc, "data_parallel_size", 1) or 1)
-    if root and not _AGENT and dp_size == 1:
+    if root and not _AGENT:
         try:
+            index = core_hook.dp_index(core)
+            root = core_hook.dp_root(root, index)
             agent = Agent(core, root)
             os.makedirs(root, exist_ok=True)
             _AGENT.append(agent)
             _write_json(os.path.join(root, "ready.json"), {
                 "pid": os.getpid(), "api_pid": os.getppid(), "boot": agent.boot,
-                "live_fields": list(LIVE_FIELDS), "dp_size": dp_size, "t": time.time()})
+                "live_fields": list(LIVE_FIELDS), "dp_size": dp_size, "dp_index": index,
+                "t": time.time()})
             return (root, agent.handle, 0.005)
         except Exception as e:          # noqa: BLE001 - the engine runs without the agent
             print(f"{TAG}: agent not started: {e!r}", file=sys.stderr, flush=True)
-    elif root and dp_size != 1:
-        print(f"{TAG}: data_parallel_size={dp_size}: no live agent (DP=1 only)",
-              file=sys.stderr, flush=True)
     return None
 
 
@@ -332,11 +334,49 @@ def read_ready(root):
     return ipc.read_json(os.path.join(root, "ready.json"))
 
 
-def request(root, op, timeout=15.0, **payload):
-    """Send one command; return the agent's reply, or {"ok": False, "error"} on timeout."""
+def _request_one(root, op, timeout, payload):
     r = ipc.file_channel_call(root, {"op": op, **payload}, timeout=timeout, poll_s=0.002)
     r["client_roundtrip_s"] = r.get("client_round_trip_s", 0.0)
     if r.get("lost"):
         return {"ok": False, "error": f"no reply from the live agent in {timeout} s",
                 "client_roundtrip_s": r["client_roundtrip_s"]}
     return r
+
+
+_REVERT = (("max_num_seqs", "target_max_num_seqs"),
+           ("max_num_batched_tokens", "max_num_scheduled_tokens"),
+           ("scheduling_policy", "scheduling_policy"))
+
+
+def request(root, op, timeout=15.0, **payload):
+    """Send one command; return the agent's reply, or {"ok": False, "error"} on timeout.
+
+    At data parallel > 1 the command goes to every DP rank's agent in parallel. The reply is
+    rank 0's plus `ranks` (every rank's reply, rank order) and is ok only when every rank is.
+    A `set` that fails on some rank is put back on the ranks that applied it (their `before`
+    values), so the ranks never keep different limits."""
+    ranks = core_hook.dp_roots(root, marker="ready.json")
+    want = int((read_ready(root) or {}).get("dp_size") or 1)
+    if len(ranks) <= 1 and want <= 1:
+        return _request_one(root, op, timeout, payload)
+    if len(ranks) < want:
+        return {"ok": False, "error": f"only {len(ranks)} of {want} DP ranks have a live agent",
+                "client_roundtrip_s": 0.0}
+    import concurrent.futures as cf
+    t0 = time.perf_counter()
+    with cf.ThreadPoolExecutor(len(ranks)) as pool:
+        replies = list(pool.map(lambda r: _request_one(r, op, timeout, payload), ranks))
+    out = {**replies[0], "ranks": replies, "dp": len(ranks),
+           "client_roundtrip_s": round(time.perf_counter() - t0, 6)}
+    bad = [i for i, r in enumerate(replies) if not r.get("ok")]
+    if bad:
+        out["ok"] = False
+        out["error"] = "; ".join(f"dp{i}: {replies[i].get('error')}" for i in bad)
+        if op == "set":
+            values = payload.get("values") or {}
+            for i, r in enumerate(replies):
+                before = r.get("before") or {}
+                if r.get("ok"):
+                    old = {k: before[b] for k, b in _REVERT if k in values and b in before}
+                    r["reverted"] = _request_one(ranks[i], "set", timeout, {"values": old}).get("ok")
+    return out

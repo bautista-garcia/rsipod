@@ -528,6 +528,13 @@ def serve_cmd(a, vargv, v):
     return cmd
 
 
+def _dp_arg(v):
+    """The data parallel size as an extra positional for weights.probe, only when > 1 (an
+    engine then uses TP x DP GPUs, and every one needs its daemon socket)."""
+    dp = int((v.get("args") or {}).get("data_parallel_size") or 1)
+    return [dp] if dp > 1 else []
+
+
 def preflight(a, v, env):
     """Holder checks that stop this start before anything runs (each names its override), and
     the report fields of the checks that ran."""
@@ -543,7 +550,7 @@ def preflight(a, v, env):
             found.append(pr.finding)
     elif load_format(a, v) == "ipc_cache":
         pr = weights.probe(socket_dir(a, v), env.get("CUDA_VISIBLE_DEVICES"),
-                           v["args"]["tensor_parallel_size"])
+                           v["args"]["tensor_parallel_size"], *_dp_arg(v))
         rep["weights_probe"] = pr
         if not pr["ok"] and not a.weights_accept_missing:
             found.append(weights.daemon_finding(pr))
@@ -1503,7 +1510,7 @@ def reconfigure(launcher_args, patch_vargv, raw_argv=()):
         if load_format(launcher_args, new_parsed) == "ipc_cache":
             preflight_report["weights_probe"] = weights.probe(
                 socket_dir(launcher_args, new_parsed), env.get("CUDA_VISIBLE_DEVICES"),
-                new_parsed["args"]["tensor_parallel_size"])
+                new_parsed["args"]["tensor_parallel_size"], *_dp_arg(new_parsed))
     t_stop = time.perf_counter()
     stop_info = stop_engine(launcher_args.pid, port=old_port, marker=state.get("live_dir"),
                             start_time=state.get("start_time"))

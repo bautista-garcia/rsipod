@@ -212,22 +212,7 @@ class WorkerGroup(C.Participant):
     del _m
 
 
-def dp_index(core):
-    """This engine core's DP rank. Non-MoE DP ranks are reconfigured as independent engines
-    (data_parallel_size 1, rank 0), so `data_parallel_index` is the only field that still
-    holds the real rank there."""
-    cfg = getattr(core, "vllm_config", None) or getattr(
-        getattr(core, "model_executor", None), "vllm_config", None)
-    pc = getattr(cfg, "parallel_config", None)
-    idx = getattr(pc, "data_parallel_index", None)
-    if idx is None:
-        idx = getattr(pc, "data_parallel_rank", 0)
-    return int(idx or 0)
-
-
-def dp_root(root, index):
-    """Channel folder of DP rank `index`: rank 0 keeps `root`, rank k uses `root/dp<k>`."""
-    return root if not index else os.path.join(root, f"dp{index}")
+dp_index, dp_root = core_hook.dp_index, core_hook.dp_root
 
 
 def parallel(core):
