@@ -24,6 +24,7 @@ class FanOutTest(unittest.TestCase):
         self.fail = {}                                       # (rank, op) -> reply at the commit
         self.prepare_fail = {}                               # (rank, op) -> reply before the gate
         self.left, self.gate_opened_after = None, []         # sizes without graphs after a commit
+        self.capture_s = 0.5                                 # a rank's capture seconds per size
 
         def send(root, cmd, timeout=300.0, **_kw):
             rank = 1 if root.endswith("dp1") else 0
@@ -47,7 +48,7 @@ class FanOutTest(unittest.TestCase):
                 receipt = {"rebuild": {"ranks": {"0": {"ok": True, "eager": {"FULL": left}}}}} if left else {}
                 return {"ok": True, "outcome": "committed", "txn": cmd["plan"]["id"], "receipt": receipt}
             if cmd["op"] == "recapture_extend":
-                return {"ok": True, "seconds": 0.5 * len(cmd["sizes"] or [0])}
+                return {"ok": True, "seconds": self.capture_s * len(cmd["sizes"] or [0])}
             return {"ok": True}
 
         for target, fake in ((dp_client.client, "send"),):
@@ -116,17 +117,27 @@ class FanOutTest(unittest.TestCase):
 
     def test_graphs_are_captured_in_growing_slices_after_the_commit_pause(self):
         """Input: a rebuild plan with no sizes; the commit leaves 7 sizes eager; the fake
-        pauses take no time (always under the slice target). Expected: the commit pause holds
+        captures take no time (always under the slice target). Expected: the commit pause holds
         no capture; then slices of 1, 2 and 4 sizes, largest first, each in its own pause.
         Pain points: one pause held every capture (tens of seconds on a large model), and one
         pause per size paid the fixed cost of a capture call 64 times."""
-        self.left = [64, 32, 16, 8, 4, 2, 1]
+        self.left, self.capture_s = [64, 32, 16, 8, 4, 2, 1], 0.0
         plan = {"id": "t", "modules": {}, "rebuild": ["R1"], "recapture": {}}
         r = dp_client.run(self.root, 1, {"op": "txn", "plan": plan}, capture_gap_s=0)
         self.assertTrue(r["ok"])
         ext = [cmd["sizes"] for rank, op, cmd in self.sent if op == "recapture_extend" and rank == 0]
         self.assertEqual(ext, [[64], [32, 16], [8, 4, 2, 1]])
         self.assertEqual([p.split("?")[0] for p in self.http], ["/pause", "/resume"] * 4)
+
+    def test_a_slice_stops_growing_when_the_capture_call_reaches_the_target(self):
+        """Input: 15 sizes at 0.5 s of capture per size and a 2 s target. Expected: slices of
+        1, 2, 4 (2 s: stop growing), 4, 4 sizes. The growth reads the ranks' capture seconds,
+        not the pause round trip (which also holds the wait for the step in flight)."""
+        self.left = list(range(15, 0, -1))
+        plan = {"id": "t", "modules": {}, "rebuild": ["R1"], "recapture": {}}
+        dp_client.run(self.root, 1, {"op": "txn", "plan": plan}, capture_gap_s=0)
+        ext = [len(cmd["sizes"]) for rank, op, cmd in self.sent if op == "recapture_extend" and rank == 0]
+        self.assertEqual(ext, [1, 2, 4, 4, 4])
 
     def test_no_slice_target_captures_everything_in_one_pause(self):
         """Input: the same plan with `capture_slice_s=None`. Expected: one capture call with

@@ -35,8 +35,8 @@ needs one is a finding, not a silent swap.
   before the resume. A rank that fails its prepare aborts the others at their gates with no
   pause at all, and so does an engine that does not pause in `pause_timeout`. A graph rebuild
   commits with an empty capture (steps run eager on the new code) and the graphs are captured
-  after it in slices, one short pause each, largest sizes first; slices grow while a pause
-  stays under `capture_slice_s`, and all but the last run with the collector off
+  after it in slices, one short pause each, largest sizes first; slices grow while the ranks'
+  capture time stays under `capture_slice_s` (`None`: one pause for all), and all but the last run with the collector off
   (`light_gc`: vLLM's gc freeze is two full collections per capture call).
 - **Never raise across the RPC** (`worker_ext.Endpoint`). A method that raises on one rank
   leaves the other ranks' replies queued in the executor, and every later call reads the reply

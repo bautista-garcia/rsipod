@@ -138,8 +138,8 @@ def _undo_all(rs, txn, timeout):
 def _capture_in_slices(root, port, rs, txn, sizes, replies, timeout, capture_timeout, slice_s, gap_s, pauses):
     """Capture `sizes` on every rank, one pause per slice. A capture call has a fixed cost
     (session, sync, collect) besides the cost per size, so slices grow: the first holds one
-    size (the largest, the dearest), and each next one twice as many while a pause stays
-    under `slice_s`; a pause over twice `slice_s` halves the next slice. `slice_s` None or 0:
+    size (the largest, the dearest), and each next one twice as many while twice the ranks'
+    capture time still fits `slice_s`; a call over 1.5 x `slice_s` halves the next slice. `slice_s` None or 0:
     one slice with every size (the least total time, the longest pause).
     Returns (ok, rolled_back)."""
     todo = [None] if sizes is None else list(sizes)
@@ -170,7 +170,11 @@ def _capture_in_slices(root, port, rs, txn, sizes, replies, timeout, capture_tim
                 reply["outcome"] = "rolled_back"
             return False, rolled_back
         if slice_s:
-            n = n * 2 if pauses[-1] < slice_s else (max(1, n // 2) if pauses[-1] > 2 * slice_s else n)
+            # the ranks' own capture time decides: the pause also holds the wait for the step
+            # that was in flight, which a larger slice does not make longer
+            spent = max((e.get("seconds") or 0.0) for e in ext)
+            # double only when twice this slice still fits the target
+            n = n * 2 if 2 * spent <= slice_s else (max(1, n // 2) if spent > 1.5 * slice_s else n)
         if todo:
             time.sleep(gap_s)
     return True, []
