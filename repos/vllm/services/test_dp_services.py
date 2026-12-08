@@ -8,6 +8,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import core_hook  # noqa: E402
 import live_reconfig as LR  # noqa: E402
 import weights  # noqa: E402
+from weights import socket_paths  # noqa: E402
 
 
 def _ranks(tmp_path, n, dp_size):
@@ -67,7 +68,8 @@ def test_the_weight_daemon_serves_tp_times_dp_gpus(tmp_path, monkeypatch):
     engine), and the daemon command carries --data-parallel-size 2."""
     asked = []
     monkeypatch.setattr(weights, "gpu_uuids", lambda visible, n: asked.append(n) or [f"GPU-{i}" for i in range(n)])
-    assert len(weights.socket_paths(str(tmp_path), "0,1,2,3", 2, 2)) == 4 and asked == [4]
+    visible = ",".join(str(i) for i in range(4))
+    assert len(socket_paths(str(tmp_path), visible, 2, 2)) == 4 and asked == [4]
     cmd = weights.daemon_cmd("m", str(tmp_path), tp=2, dp=2)
     assert cmd[cmd.index("--data-parallel-size") + 1] == "2"
     assert "--data-parallel-size" not in weights.daemon_cmd("m", str(tmp_path), tp=2)
