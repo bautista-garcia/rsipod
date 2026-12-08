@@ -432,6 +432,20 @@ def _override_finding_payload(observed, expected):
     }
 
 
+# Keys vLLM's parser fills with a new random value on every parse (KVTransferConfig.engine_id:
+# a uuid). Two parses of the same argv differ in them, so they say nothing about the merge.
+_PER_PARSE_KEYS = frozenset(("engine_id",))
+
+
+def _stable(value):
+    """`value` without the keys the parser generates anew on each parse."""
+    if isinstance(value, dict):
+        return {k: _stable(v) for k, v in value.items() if k not in _PER_PARSE_KEYS}
+    if isinstance(value, (list, tuple)):
+        return [_stable(v) for v in value]
+    return value
+
+
 def override_finding(patch_argv, old_parsed, new_parsed):
     """A `vllm_args_override` finding when the merged argv (`override`) differs unexpectedly from
     `old_parsed` and `patch_argv`: checks model identity, non-model `FIELDS` and `explicit`
@@ -488,7 +502,7 @@ def override_finding(patch_argv, old_parsed, new_parsed):
         for dest in sorted(set(old_ev) | set(new_ev)):
             if dest == "model_tag" or dest in patch_dests:
                 continue
-            if (dest in old_ev) != (dest in new_ev) or old_ev.get(dest) != new_ev.get(dest):
+            if (dest in old_ev) != (dest in new_ev) or _stable(old_ev.get(dest)) != _stable(new_ev.get(dest)):
                 return _override_finding_payload(
                     f"the merged argv altered untouched option {dest!r}: "
                     f"{old_ev.get(dest)!r} -> {new_ev.get(dest)!r}",
