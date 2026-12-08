@@ -29,6 +29,24 @@ How every major `vllm serve` CLI argument is classified for runtime reconfigurat
 | `--enable-chunked-prefill` / `--no-enable-chunked-prefill` | `enable_chunked_prefill` | `SchedulerConfig.enable_chunked_prefill`, `Scheduler.chunked_prefill_enabled` | Flip scheduler chunking flag at step boundary. | `< 20 ms` | **Trivial (`~20 LoC`)** — attribute swap on `Scheduler`. |
 | `--async-scheduling` / `--no-async-scheduling` | `async_scheduling` | `EngineCoreProc` step loop dispatch | Toggle async output processing / step overlap flag between batches. | `< 50 ms` | **Low (`~40 LoC`)** — drain 1 step in `EngineCoreProc` before toggling. |
 
+The per-step scheduler settings below are also live (`live_reconfig.SCHED_FIELDS`). vLLM reads each
+of them again on every scheduling step, so the live agent writes the attribute between two steps:
+
+| CLI Flag (`vllm serve`) | Parser Dest | Attribute the step reads |
+|---|---|---|
+| `--long-prefill-token-threshold` | `long_prefill_token_threshold` | `Scheduler.scheduler_config.long_prefill_token_threshold` |
+| `--long-prefill-token-threshold-adaptive` | `long_prefill_token_threshold_adaptive` | `Scheduler.adaptive_long_prefill_threshold` |
+| `--prefill-schedule-interval` | `prefill_schedule_interval` | `EngineCore.prefill_schedule_interval` |
+| `--max-num-active-seqs` | `max_num_active_seqs` | `Scheduler.max_num_active_reqs` (at most the boot `max_num_seqs`) |
+| `--max-async-kv-loads-per-step` | `max_async_kv_loads_per_step` | `Scheduler.scheduler_config.max_async_kv_loads_per_step` |
+| `--max-num-inflight-kv-loads` | `max_num_inflight_kv_loads` | `Scheduler.scheduler_config.max_num_inflight_kv_loads` |
+| `--scheduler-reserve-full-isl` | `scheduler_reserve_full_isl` | `Scheduler.scheduler_reserve_full_isl` |
+| `--cache-aware-admission-window` | `cache_aware_admission_window` | `Scheduler.cache_aware_window` (fcfs policy and prefix caching only) |
+| `--cache-aware-admission-threshold` | `cache_aware_admission_threshold` | `Scheduler.cache_aware_threshold` |
+
+A setting that the running vLLM build does not have is refused. At data parallel > 1 each rank
+takes the new value on its own step gap, so the ranks differ for some steps.
+
 ---
 
 ### Tier 1B — `in_process_graph` (`0.5 – 2.0 s`, Live Dispatch Toggle or CUDA Graph Recapture)

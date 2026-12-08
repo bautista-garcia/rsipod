@@ -25,6 +25,13 @@ What can be changed live (LIVE_FIELDS), and only within what the engine was buil
 - `max_num_batched_tokens` -> `scheduler.max_num_scheduled_tokens`, value <= the boot value
   (runner buffers are sized by it); below max_model_len only with chunked prefill on.
 - `scheduling_policy` rebuilds both waiting queues for fcfs or priority.
+- SCHED_FIELDS: the scheduler settings vLLM reads again on every step (the long-prefill cap and
+  its adaptive floor, the prefill schedule interval, the active-request cap, the two KV load
+  limits, full-ISL reservation, cache-aware admission). The agent writes the attribute the
+  step reads; a field this vLLM build does not have is refused. At data parallel > 1 the ranks
+  take a new value some steps apart (each on its own step gap): for the prefill schedule
+  interval the ranks' prefill steps are then out of line for those steps (balance, not
+  correctness).
 Everything else (max_model_len, prefix caching, eager/graph mode, ...) has
 no live consumer: engine.py restarts the engine for it and says so.
 
@@ -48,7 +55,20 @@ from services import core_hook  # noqa: E402
 TAG = "RSIPOD_LIVE_RECONFIG"
 ENV = "RSIPOD_LIVE_RECONFIG_DIR"
 POLICY_FILE = "policy.json"
-LIVE_FIELDS = ("max_num_seqs", "max_num_batched_tokens", "scheduling_policy")
+# The scheduler settings vLLM reads again on every step: name -> (kind, minimum, owner, attribute).
+# owner: "cfg" = scheduler.scheduler_config, "sched" = the scheduler, "core" = the engine core.
+SCHED_FIELDS = {
+    "long_prefill_token_threshold": ("int", 0, "cfg", "long_prefill_token_threshold"),
+    "long_prefill_token_threshold_adaptive": ("bool", None, "sched", "adaptive_long_prefill_threshold"),
+    "prefill_schedule_interval": ("int", 1, "core", "prefill_schedule_interval"),
+    "max_num_active_seqs": ("int", 1, "sched", "max_num_active_reqs"),
+    "max_async_kv_loads_per_step": ("opt_int", 1, "cfg", "max_async_kv_loads_per_step"),
+    "max_num_inflight_kv_loads": ("opt_int", 1, "cfg", "max_num_inflight_kv_loads"),
+    "scheduler_reserve_full_isl": ("bool", None, "sched", "scheduler_reserve_full_isl"),
+    "cache_aware_admission_window": ("int", 0, "sched", "cache_aware_window"),
+    "cache_aware_admission_threshold": ("float", 0.0, "sched", "cache_aware_threshold"),
+}
+LIVE_FIELDS = ("max_num_seqs", "max_num_batched_tokens", "scheduling_policy", *SCHED_FIELDS)
 SCHEDULING_POLICIES = ("fcfs", "priority")
 _AGENT = []
 _POLICY_CACHE = {"path": None, "mtime_ns": None, "policy": None}
@@ -70,6 +90,11 @@ def check_values(values, boot):
             if value not in SCHEDULING_POLICIES:
                 problems.append(f"scheduling_policy={value!r}: expected fcfs or priority")
             continue
+        if name in SCHED_FIELDS:
+            problem = _check_sched_value(name, value, boot)
+            if problem:
+                problems.append(problem)
+            continue
         if not isinstance(value, int) or isinstance(value, bool) or value < 1:
             problems.append(f"{name}={value!r}: must be a positive integer")
             continue
@@ -84,6 +109,26 @@ def check_values(values, boot):
                         f"{boot['max_model_len']} without chunked prefill: long prompts would "
                         "never be scheduled")
     return problems
+
+
+def _check_sched_value(name, value, boot):
+    kind, low = SCHED_FIELDS[name][:2]
+    if kind == "bool":
+        return None if isinstance(value, bool) else f"{name}={value!r}: must be true or false"
+    if kind == "float":
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not low <= value <= 1.0:
+            return f"{name}={value!r}: must be a number from {low} to 1.0"
+        return None
+    if value is None and kind == "opt_int":
+        return None
+    if not isinstance(value, int) or isinstance(value, bool) or value < low:
+        return f"{name}={value!r}: must be an integer >= {low}"
+    if name == "max_num_active_seqs" and boot.get("max_num_seqs") and value > boot["max_num_seqs"]:
+        return (f"max_num_active_seqs={value} above the boot max_num_seqs "
+                f"{boot['max_num_seqs']}: the runner has no more slots; restart")
+    if name == "long_prefill_token_threshold" and value and boot.get("chunked_prefill") is False:
+        return "long_prefill_token_threshold: chunked prefill is off, the cap has no effect; restart"
+    return None
 
 
 # -- agent (engine-core process) -----------------------------------------------------------
@@ -153,13 +198,53 @@ class Agent:
             "max_model_len": int(cfg.model_config.max_model_len),
             "chunked_prefill": bool(getattr(sc, "enable_chunked_prefill", False)),
         }
+        self.boot["sched"] = {n: self._get(n) for n in SCHED_FIELDS if self._owner(n) is not None}
         self.target_seqs = self.boot["max_num_seqs"]
         self.steps = 0
         self.lock = threading.Lock()
 
+    def _owner(self, name):
+        """The object that holds the live value of `name`, or None when this vLLM build has no
+        such attribute (the field is then refused: fail closed)."""
+        owner, attr = SCHED_FIELDS[name][2:]
+        s = self.core.scheduler
+        obj = {"cfg": getattr(s, "scheduler_config", None), "sched": s, "core": self.core}[owner]
+        return obj if obj is not None and hasattr(obj, attr) else None
+
+    def _get(self, name):
+        return getattr(self._owner(name), SCHED_FIELDS[name][3])
+
+    def _set(self, name, value):
+        obj, attr = self._owner(name), SCHED_FIELDS[name][3]
+        try:
+            setattr(obj, attr, value)
+        except Exception:               # noqa: BLE001 - a frozen or validating config class
+            object.__setattr__(obj, attr, value)
+        if getattr(obj, attr) != value:
+            raise RuntimeError(f"{name}: the value did not stay set")
+
+    def _sched_problems(self, values):
+        """Checks that need the running scheduler (not only the boot limits)."""
+        problems = []
+        s = self.core.scheduler
+        for name in values:
+            if name in SCHED_FIELDS and self._owner(name) is None:
+                problems.append(f"{name}: this vLLM build has no such scheduler setting")
+        policy = values.get("scheduling_policy", s.policy.value)
+        window = values.get("cache_aware_admission_window",
+                            self._get("cache_aware_admission_window")
+                            if self._owner("cache_aware_admission_window") is not None else 0)
+        if window and policy != "fcfs":
+            problems.append("cache_aware_admission_window > 0 needs the fcfs policy")
+        cache = getattr(getattr(s, "cache_config", None), "enable_prefix_caching", None)
+        if values.get("cache_aware_admission_window") and cache is False:
+            problems.append("cache_aware_admission_window > 0 needs prefix caching; restart")
+        return problems
+
     def scheduler_view(self):
         s = self.core.scheduler
-        return {"max_num_running_reqs": int(s.max_num_running_reqs),
+        return {"sched": {n: self._get(n) for n in SCHED_FIELDS if self._owner(n) is not None},
+                "max_num_running_reqs": int(s.max_num_running_reqs),
                 "max_num_scheduled_tokens": int(s.max_num_scheduled_tokens),
                 "target_max_num_seqs": int(self.target_seqs),
                 "scheduling_policy": s.policy.value,
@@ -177,7 +262,7 @@ class Agent:
         """On the loop thread, between two steps."""
         t0 = time.perf_counter()
         before = self.scheduler_view()
-        problems = check_values(values, self.boot)
+        problems = check_values(values, self.boot) or self._sched_problems(values)
         if problems:
             return {"ok": False, "error": "; ".join(problems), "before": before,
                     "after": before, "boot": self.boot}
@@ -189,6 +274,9 @@ class Agent:
                             {"scheduling_policy": values["scheduling_policy"]})
         if "max_num_batched_tokens" in values:
             s.max_num_scheduled_tokens = int(values["max_num_batched_tokens"])
+        for name in values:
+            if name in SCHED_FIELDS:
+                self._set(name, values[name])
         if "max_num_seqs" in values:
             self.target_seqs = int(values["max_num_seqs"])
             s.max_num_running_reqs = max(self.target_seqs, len(s.running))
