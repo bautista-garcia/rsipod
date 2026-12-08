@@ -73,6 +73,8 @@ IN_PROCESS_INSTANT_FIELDS = (
     "scheduling_policy",
     "enable_chunked_prefill",
     "async_scheduling",
+    *(name for name in LIVE_FIELDS
+      if name not in ("max_num_seqs", "max_num_batched_tokens", "scheduling_policy")),
 )
 
 # Tier 1B (in_process_graph): execution/compilation flags. No live consumer: they restart.
