@@ -36,6 +36,11 @@ Contract:
 - Every outcome is one log line, `rsipod kvplan: {json}` (with the seconds the step took) or
   `rsipod kvplan finding: {json}`. engine.py counts them (kvplan_report).
 
+- RSIPOD_KVPLAN_MARKS (`module:dict`, comma list): records a plugin leaves in a module dict
+  during the profile run and that later start-up steps require. They are stored in the plan and
+  filled again on reuse (a reuse skips the plugin's wrapper with the profile run). A plan
+  recorded without them is profiled again when the variable is set ("kvplan_no_marks").
+
 What moves: kernels the profile run would JIT-compile are compiled at their first use instead
 (warmup, or the first request in eager mode).
 Risk: an edit that changes activation memory but not the config reuses a stale size. Set
@@ -179,6 +184,31 @@ def grow_workspace(sizes):
     return workspace_bytes()
 
 
+def mark_names():
+    """RSIPOD_KVPLAN_MARKS: `module:dict` pairs (comma list). A plugin that wraps the profile run
+    can leave a record in a module dict that later start-up steps require (a proof that it ran,
+    with what it reserved). A reused plan skips the profile run and the plugin with it, so the
+    dict is stored in the plan after a measured start and filled again on reuse."""
+    return [tuple(x.split(":", 1)) for x in os.environ.get("RSIPOD_KVPLAN_MARKS", "").split(",") if ":" in x]
+
+
+def read_marks():
+    out = {}
+    for mod, name in mark_names():
+        value = getattr(sys.modules.get(mod), name, None)
+        if isinstance(value, dict) and value:
+            out[f"{mod}:{name}"] = dict(value)
+    return out
+
+
+def replay_marks(marks):
+    import importlib
+    for mod, name in mark_names():
+        saved = (marks or {}).get(f"{mod}:{name}")
+        if saved:
+            getattr(importlib.import_module(mod), name).update(saved)
+
+
 def fits(free, rec, requested):
     """Can a start with `free` bytes free reuse plan `rec`? Its KV size was measured inside the
     engine's budget `requested` (part of the key), so free memory that holds the budget is
@@ -211,6 +241,12 @@ def wrap(orig):
                  actions=["accept: this start records a new plan if its measurement is "
                           "positive", "free the GPU memory held by other processes"])
             rec = None
+        if rec is not None and mark_names() and "marks" not in rec:
+            _say("kvplan_no_marks", finding=True, key=key(idn), rank=idn["rank"],
+                 why="RSIPOD_KVPLAN_MARKS is set and this plan was recorded without it; "
+                     "profiling and replacing it")
+            rec = None
+            unusable = True     # no mismatch finding below: the plan is for this config
         local = rec is not None and fits(free, rec, int(self.requested_memory))
         agreed = all_agree(local)
         if rec is not None and agreed:
@@ -218,6 +254,7 @@ def wrap(orig):
                 if rec["attrs"].get(name) is not None:
                     setattr(self, name, rec["attrs"][name])
             ws = grow_workspace(rec.get("workspace_bytes"))
+            replay_marks(rec.get("marks"))
             _say("reused", key=key(idn), rank=idn["rank"], bytes=rec["result"],
                  free_then=rec["init_free"], free_now=free, workspace=ws,
                  seconds=round(time.perf_counter() - t0, 3))
@@ -256,7 +293,8 @@ def wrap(orig):
         attrs = {n: (int(getattr(self, n)) if getattr(self, n, None) is not None else None)
                  for n in ATTRS}
         path = save(plan_dir, idn, {"result": int(result), "init_free": free, "attrs": attrs,
-                                    "workspace_bytes": workspace_bytes() or []})
+                                    "workspace_bytes": workspace_bytes() or [],
+                                    **({"marks": read_marks()} if mark_names() else {})})
         _say("measured", key=key(idn), rank=idn["rank"], bytes=int(result), plan=path.name,
              seconds=round(time.perf_counter() - t0, 3))
         return result

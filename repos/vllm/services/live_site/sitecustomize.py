@@ -1,5 +1,6 @@
 """Loads the live reconfiguration agent (../live_reconfig.py) in every engine process when
-RSIPOD_LIVE_RECONFIG_DIR is set, then runs the next `sitecustomize` on sys.path (Python imports
+RSIPOD_LIVE_RECONFIG_DIR is set and the weight cache patches (../weights_patch.py, which act
+only when RSIPOD_HOST_TABLES_DIR is set or a weight cache daemon runs), then runs the next `sitecustomize` on sys.path (Python imports
 only the first one it finds, so this one must not hide another, such as the lab's startup hooks).
 engine.py puts this folder first on the engine's PYTHONPATH."""
 import importlib.util
@@ -15,6 +16,18 @@ if os.environ.get("RSIPOD_LIVE_RECONFIG_DIR"):
         live_reconfig.install()
     except Exception as e:  # noqa: BLE001 - never stop the engine from starting
         print(f"RSIPOD_LIVE_RECONFIG: not installed: {e!r}", file=sys.stderr, flush=True)
+    finally:
+        sys.path.remove(os.path.dirname(_here))
+
+# Always installed: a zygote starts without RSIPOD_HOST_TABLES_DIR and its forked server gets
+# the request's value; each patch reads the variable when it runs, not here.
+if True:
+    sys.path.insert(0, os.path.dirname(_here))
+    try:
+        import weights_patch
+        weights_patch.install()
+    except Exception as e:  # noqa: BLE001 - never stop the engine from starting
+        print(f"RSIPOD_HOST_TABLES: not installed: {e!r}", file=sys.stderr, flush=True)
     finally:
         sys.path.remove(os.path.dirname(_here))
 

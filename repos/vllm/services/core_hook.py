@@ -24,6 +24,46 @@ TARGET_MODULE = "vllm.v1.engine.core"
 _PLUGINS: dict[str, "CorePlugin"] = {}
 
 
+def dp_index(core):
+    """This engine core's DP rank. Non-MoE DP ranks are reconfigured as independent engines
+    (data_parallel_size 1, rank 0), so `data_parallel_index` is the only field that still
+    holds the real rank there."""
+    cfg = getattr(core, "vllm_config", None) or getattr(
+        getattr(core, "model_executor", None), "vllm_config", None)
+    pc = getattr(cfg, "parallel_config", None)
+    idx = getattr(pc, "data_parallel_index", None)
+    if idx is None:
+        idx = getattr(pc, "data_parallel_rank", 0)
+    return int(idx or 0)
+
+
+def dp_root(root, index):
+    """Control folder of DP rank `index`: rank 0 keeps `root`, rank k uses `root/dp<k>`."""
+    return root if not index else os.path.join(root, f"dp{index}")
+
+
+def gate_path(root, txn, word):
+    """Gate file of one transaction on one DP rank: `prepared` (written by the host when its
+    phase 1 is done), `go` / `abort` (written by the DP client)."""
+    return os.path.join(root, "gate", f"{str(txn).replace(os.sep, '_')}.{word}")
+
+
+def dp_roots(root, marker=None):
+    """Control folders of every DP rank under `root`, rank order (rank 0 is `root` itself).
+    With `marker`, only rank folders that hold that file."""
+    out = {0: os.fspath(root)}
+    try:
+        names = os.listdir(root)
+    except OSError:
+        names = []
+    for name in names:
+        path = os.path.join(root, name)
+        if name.startswith("dp") and name[2:].isdigit() and os.path.isdir(path):
+            out[int(name[2:])] = path
+    return [out[k] for k in sorted(out)
+            if marker is None or os.path.exists(os.path.join(out[k], marker))]
+
+
 class LoopJob:
     """Callable submitted to `EngineCoreProc.input_queue`; `gap=True` waits for empty batch_queue."""
 

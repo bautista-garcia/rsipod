@@ -29,6 +29,10 @@ Contract:
   socket 6 more ("_draft"); the check counts the longest.
 - start() stops the daemon it started (its session) when the daemon does not get ready: a
   failed or timed-out daemon never stays behind holding GPU memory.
+- start() gives the daemon a folder for host tables (weights_patch.py): a model's tables in
+  host memory stay there while the daemon lives, and engines map them (no copy). start()
+  clears that folder first and when the daemon does not get ready; after you stop a daemon,
+  the next start() on the same socket dir (or `weights_patch.clear`) frees them.
 - loader_config() turns the disk fallback off: an engine that asked for resident weights
   either maps them or fails at load; it never reads the checkpoint silently.
 
@@ -39,6 +43,7 @@ import argparse, hashlib, json, os, re, socket, subprocess, sys, tempfile, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import corelab  # noqa: F401,E402  (core on sys.path)
 from rsipod import harness, proc  # noqa: E402
+import weights_patch  # noqa: E402
 
 READY = re.compile(r"Weight cache daemon READY")
 MAX_SOCK_PATH = 107     # Linux sun_path is 108 bytes with the trailing NUL
@@ -94,9 +99,11 @@ def gpu_uuids(visible, tp):
     return uuids if len(uuids) == tp else None
 
 
-def socket_paths(socket_dir, visible, tp):
-    """The socket each rank's loader dials, or None when the GPU uuids are unknown."""
-    uuids = gpu_uuids(visible, tp)
+def socket_paths(socket_dir, visible, tp, dp=1):
+    """The socket each rank's loader dials, or None when the GPU uuids are unknown. An engine
+    uses TP x DP GPUs (data parallel: every DP rank has its own TP group and its own daemon
+    socket per GPU)."""
+    uuids = gpu_uuids(visible, tp * max(1, int(dp or 1)))
     if uuids is None:
         return None
     return [os.path.join(socket_dir, socket_name(u)) for u in uuids]
@@ -112,13 +119,14 @@ def _answers(path, timeout=2.0):
             return False
 
 
-def probe(socket_dir, visible=None, tp=1):
+def probe(socket_dir, visible=None, tp=1, dp=1):
     """{"ok", "socket_dir", "missing", "matched_gpus", "seconds"}. With GPU uuids known, every
     rank's socket must answer. Without them (no nvidia-smi, or fewer visible GPUs than tp) the
     probe cannot match a socket to a GPU: ok is False, matched_gpus False, "error" says why and
     "answering" lists the daemon sockets in the folder that answer (any GPU's)."""
     t0 = time.time()
-    paths = socket_paths(socket_dir, visible, tp)
+    paths = socket_paths(socket_dir, visible, tp, dp)
+    tp = tp * max(1, int(dp or 1))      # GPUs of the engine, for the message below
     if paths is None:
         try:
             found = sorted(os.path.join(socket_dir, n) for n in os.listdir(socket_dir)
@@ -157,9 +165,11 @@ def loader_config(socket_dir, mode="zero_copy"):
     return {"socket_dir": socket_dir, "mode": mode, "fallback": False}
 
 
-def daemon_cmd(model, socket_dir, tp=1, max_model_len=None, vllm="vllm", extra=()):
+def daemon_cmd(model, socket_dir, tp=1, max_model_len=None, vllm="vllm", extra=(), dp=1):
     cmd = [vllm, "preload", "--model", model, "--tensor-parallel-size", str(tp),
            "--weight-cache-socket-dir", socket_dir]
+    if dp and int(dp) > 1:
+        cmd += ["--data-parallel-size", str(dp)]
     if max_model_len:
         cmd += ["--max-model-len", str(max_model_len)]
     return cmd + list(extra)
@@ -195,15 +205,24 @@ def stop(p, grace=10):
 
 
 def start(a, extra):
-    cmd = daemon_cmd(a.model, a.socket_dir, a.tp, a.max_model_len, a.vllm, extra)
+    cmd = daemon_cmd(a.model, a.socket_dir, a.tp, a.max_model_len, a.vllm, extra, dp=a.dp)
     finding = long_socket_path_finding(a.socket_dir)
     if finding:
         return {"pid": None, "cmd": cmd, "ready": False, "error": finding["observed"],
                 "seconds": 0.0, "finding": finding}
-    p = corelab.spawn_logged(cmd, a.log)
-    r = {"pid": p.pid, "cmd": cmd, **wait_ready(a.log, p.pid, a.timeout)}
+    # Host tables (weights_patch.py): the daemon keeps them in its own /dev/shm folder and
+    # engines map them from there. A folder left by an earlier daemon is stale: clear it.
+    tables = weights_patch.tables_dir(a.socket_dir)
+    weights_patch.clear(tables)
+    env = dict(os.environ)
+    env[weights_patch.ENV] = tables
+    site = os.path.join(os.path.dirname(os.path.abspath(__file__)), "live_site")
+    env["PYTHONPATH"] = os.pathsep.join([site] + [x for x in (env.get("PYTHONPATH") or "").split(os.pathsep) if x and x != site])
+    p = corelab.spawn_logged(cmd, a.log, env=env)
+    r = {"pid": p.pid, "cmd": cmd, "host_tables_dir": tables, **wait_ready(a.log, p.pid, a.timeout)}
     if not r["ready"]:
         r["stopped"] = stop(p)
+        weights_patch.clear(tables)
     return r
 
 
@@ -211,6 +230,7 @@ def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("cmd", choices=["start", "probe"])
     p.add_argument("--model"); p.add_argument("--tp", type=int, default=1)
+    p.add_argument("--dp", type=int, default=1, help="data parallel size of the engine")
     p.add_argument("--max-model-len", type=int)
     p.add_argument("--socket-dir", default=default_socket_dir())
     p.add_argument("--log"); p.add_argument("--vllm", default="vllm")
@@ -218,7 +238,7 @@ def main(argv=None):
     a, extra = p.parse_known_args(argv)
     extra = [x for x in extra if x != "--"]
     if a.cmd == "probe":
-        r = probe(a.socket_dir, os.environ.get("CUDA_VISIBLE_DEVICES"), a.tp)
+        r = probe(a.socket_dir, os.environ.get("CUDA_VISIBLE_DEVICES"), a.tp, a.dp)
         if not r["ok"]:
             r["finding"] = daemon_finding(r)
         print(json.dumps(r))

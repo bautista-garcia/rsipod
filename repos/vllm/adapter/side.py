@@ -473,7 +473,8 @@ class Side(Endpoint):
             return F.ok(**RC.graphs(eng), guard=self.graph_guard.stats())
         if method in ("recapture_extend", "r1_extend"):
             return self.recapture.extend(eng, p["txn"], self.lp.journal, self.lp.witness,
-                                         p.get("sizes"), p.get("extend_id"))
+                                         p.get("sizes"), p.get("extend_id"),
+                                         light_gc=bool(p.get("light_gc")))
         if method == "recapture_extend_drop":
             return self.recapture.drop_extend(p["txn"], self.lp.journal, p.get("extend_id"))
         if self.lp._state.get(p["txn"]) != "committed":

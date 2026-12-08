@@ -114,7 +114,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import corelab  # noqa: F401,E402  (core on sys.path)
-import kvplan, live_reconfig, vllm_args, weights, zygote  # noqa: E402
+import kvplan, live_reconfig, vllm_args, weights, weights_patch, zygote  # noqa: E402
 import forksafe  # noqa: E402
 from rsipod import harness, ipc, proc  # noqa: E402  (stdlib only)
 from rsipod.warm import (  # noqa: E402  (stdlib only)
@@ -200,6 +200,11 @@ def engine_env(a, base=None):
     env["RSIPOD_LIVE_RECONFIG_DIR"] = a.live_dir
     paths = [p for p in (env.get("PYTHONPATH") or "").split(os.pathsep) if p and p != LIVE_SITE]
     env["PYTHONPATH"] = os.pathsep.join([LIVE_SITE] + paths)
+    if getattr(a, "weights", False) or getattr(a, "weights_backend", "") == "ipc_cache":
+        # Host tables of the weight cache daemon (weights_patch.py): the same folder the
+        # daemon of this socket dir was given by weights.py.
+        env[weights_patch.ENV] = weights_patch.tables_dir(
+            getattr(a, "weights_socket_dir", "") or weights.default_socket_dir())
     if a.kvplan is not None:
         # KVPlanWorker is imported by name in every worker: this folder goes on the path.
         here = str(Path(__file__).resolve().parent)
@@ -528,6 +533,13 @@ def serve_cmd(a, vargv, v):
     return cmd
 
 
+def _dp_arg(v):
+    """The data parallel size as an extra positional for weights.probe, only when > 1 (an
+    engine then uses TP x DP GPUs, and every one needs its daemon socket)."""
+    dp = int((v.get("args") or {}).get("data_parallel_size") or 1)
+    return [dp] if dp > 1 else []
+
+
 def preflight(a, v, env):
     """Holder checks that stop this start before anything runs (each names its override), and
     the report fields of the checks that ran."""
@@ -543,7 +555,7 @@ def preflight(a, v, env):
             found.append(pr.finding)
     elif load_format(a, v) == "ipc_cache":
         pr = weights.probe(socket_dir(a, v), env.get("CUDA_VISIBLE_DEVICES"),
-                           v["args"]["tensor_parallel_size"])
+                           v["args"]["tensor_parallel_size"], *_dp_arg(v))
         rep["weights_probe"] = pr
         if not pr["ok"] and not a.weights_accept_missing:
             found.append(weights.daemon_finding(pr))
@@ -1503,7 +1515,7 @@ def reconfigure(launcher_args, patch_vargv, raw_argv=()):
         if load_format(launcher_args, new_parsed) == "ipc_cache":
             preflight_report["weights_probe"] = weights.probe(
                 socket_dir(launcher_args, new_parsed), env.get("CUDA_VISIBLE_DEVICES"),
-                new_parsed["args"]["tensor_parallel_size"])
+                new_parsed["args"]["tensor_parallel_size"], *_dp_arg(new_parsed))
     t_stop = time.perf_counter()
     stop_info = stop_engine(launcher_args.pid, port=old_port, marker=state.get("live_dir"),
                             start_time=state.get("start_time"))
