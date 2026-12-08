@@ -42,6 +42,12 @@ def dp_root(root, index):
     return root if not index else os.path.join(root, f"dp{index}")
 
 
+def gate_path(root, txn, word):
+    """Gate file of one transaction on one DP rank: `prepared` (written by the host when its
+    phase 1 is done), `go` / `abort` (written by the DP client)."""
+    return os.path.join(root, "gate", f"{str(txn).replace(os.sep, '_')}.{word}")
+
+
 def dp_roots(root, marker=None):
     """Control folders of every DP rank under `root`, rank order (rank 0 is `root` itself).
     With `marker`, only rank folders that hold that file."""

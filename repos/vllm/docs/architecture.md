@@ -159,6 +159,6 @@ Not built:
 - Component restart for worker group, engine core and API server.
 - The KV holder, and any holder-driven engine-core restart with KV kept.
 - A classifier that maps an edit to live code swap, component restart, or warm engine restart (the kernel's findings are its input).
-- Reaching every rank at DP > 1: the adapter host does not start under DP engine cores yet.
+- DP ranks on more than one node: `adapter/dp_client.py` reaches the ranks of one node (one channel folder per rank).
 - Graph rebuild under load: a recompile while serving can empty worker request state and
   kill the engine; the idle rebuild works. Component restart must preempt first.
