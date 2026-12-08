@@ -148,6 +148,28 @@ def _cuda_memory(torch_module, device=None):
                 "allocated": torch_module.cuda.memory_allocated(), "device_free": free_bytes}
 
 
+# True while a capture runs that must not pay vLLM's gc freeze (a full `gc.collect()` before and
+# after, about half a second each in a worker): one slice of a capture that a later slice ends.
+_LIGHT_GC = contextvars.ContextVar("rsipod_r1_light_gc", default=False)
+
+
+@contextlib.contextmanager
+def _gc_off():
+    """No cyclic collection during the capture, and none before or after it: garbage waits
+    for the collector's next run, or for the last slice (which freezes as vLLM does)."""
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        yield
+    finally:
+        if was_enabled:
+            gc.enable()
+
+
+def _freeze(freeze_gc):
+    return _gc_off() if _LIGHT_GC.get() else freeze_gc()
+
+
 @contextlib.contextmanager
 def _capture_session(device, torch_mod, parallel_state, set_capturing, on_enter, on_exit):
     # vLLM's graph_capture() makes a new stream per call, stranding pool blocks (~132 MiB/capture);
@@ -296,7 +318,7 @@ def _vllm_v2_engine(runner, mgr, kinds, torch_mod, set_capturing, parallel_state
             for m in mods:
                 saved.append((m, m.graph_capture))
                 m.graph_capture = lambda *_a, _c=ctx, **_k: contextlib.nullcontext(_c)
-            stack.enter_context(freeze_gc())
+            stack.enter_context(_freeze(freeze_gc))
             setup_loras = getattr(runner, "maybe_setup_dummy_loras", None)
             if callable(setup_loras) and (cm := setup_loras(getattr(runner, "lora_config", None))) is not None:
                 stack.enter_context(cm)
@@ -362,7 +384,7 @@ def vllm_engine(worker):
     def session():
         return _capture_session(
             runner.device, torch, parallel_state, set_cudagraph_capturing_enabled,
-            lambda stack, _ctx: stack.enter_context(runner._freeze_gc()),
+            lambda stack, _ctx: stack.enter_context(_freeze(runner._freeze_gc)),
             lambda: runner.maybe_remove_all_loras(runner.lora_config),
         )
 
@@ -623,9 +645,11 @@ class Recapture:
                       if name(mode) not in modes and descriptors
                       and not all(self.guard.is_fresh(graph_key(mode, desc)) for desc in descriptors))
 
-    def extend(self, engine, txn, journal, witness, sizes=None, extend_id=None):
+    def extend(self, engine, txn, journal, witness, sizes=None, extend_id=None, light_gc=False):
         """Capture more of the descriptors R1 left out for txn (default: all of them).
-        extend_id names this extend so `drop_extend` can take it back (another rank's failed)."""
+        extend_id names this extend so `drop_extend` can take it back (another rank's failed).
+        light_gc: this extend is one slice of several; it runs with the collector off and
+        leaves vLLM's gc freeze (two full collections) to the last slice."""
         state = self.live.get(txn)
         if state is None:
             return F.not_ok(f"no R1 for {txn} on this rank")
@@ -635,7 +659,7 @@ class Recapture:
         want = None if sizes is None else {int(s) for s in sizes}
         chosen = {mode: [desc for desc in descriptors if want is None or _size(desc) in want]
                   for mode, descriptors in state["left"].items()}
-        result = self._capture(engine, chosen, witness, state.get("depth", 0))
+        result = self._capture(engine, chosen, witness, state.get("depth", 0), light_gc=light_gc)
         if not result["ok"]:
             return result
         for mode, descriptors in chosen.items():
@@ -676,17 +700,24 @@ class Recapture:
         unextend()
         return F.ok(dropped=True)
 
-    def _capture(self, engine, chosen, witness, depth=0):
+    def _capture(self, engine, chosen, witness, depth=0, light_gc=False):
         """Capture `chosen` ({mode: [desc]}); every key goes in just before its capture (the
         runner's dummy run asks the dispatcher for the mode). Stamps each captured graph on
         `self.guard`. On error the keys of this call come out again, so no step dispatches to
         a half-captured descriptor."""
         done, timings, added_wrapper_entries = [], [], []
         t0 = time.perf_counter()
+        if not any(chosen.values()):
+            # nothing to capture (the commit step of a sliced capture): no capture session,
+            # so none of its cost (vLLM's gc freeze, the groups' capture contexts)
+            return F.ok(report={"captured": [], "graphs": 0, "seconds": 0.0})
         order = sorted(chosen, key=lambda mode: ORDER.index(name(mode)) if name(mode) in ORDER else 9)
         slot = _STREAM_SLOT.set(depth)
+        light = _LIGHT_GC.set(bool(light_gc))
+        t_in = t_out = None
         try:
             with witness.capture(), engine.session():
+                t_in = time.perf_counter()
                 for mode in order:
                     if not chosen[mode]:
                         continue
@@ -722,6 +753,7 @@ class Recapture:
                                 self.guard.stamp(gk)
                             elif gk not in self.guard.stamps or not self.guard.is_fresh(gk):
                                 self.guard.stamp(gk)
+                t_out = time.perf_counter()
         except Exception as e:
             wrappers = [(wrapper, _attr(wrapper)) for wrapper in engine.wrappers() if _attr(wrapper)]
             _drop_descriptors(engine, wrappers, done, guard=self.guard)
@@ -735,5 +767,8 @@ class Recapture:
                 "every chosen descriptor captured")], captured=timings)
         finally:
             _STREAM_SLOT.reset(slot)
-        return F.ok(report={"captured": timings, "graphs": len(timings),
-                            "seconds": round(time.perf_counter() - t0, 6)})
+            _LIGHT_GC.reset(light)
+        t1 = time.perf_counter()
+        return F.ok(report={"captured": timings, "graphs": len(timings), "seconds": round(t1 - t0, 6),
+                            "session": {"enter_s": round(t_in - t0, 6), "exit_s": round(t1 - t_out, 6),
+                                        "light_gc": bool(light_gc)}})

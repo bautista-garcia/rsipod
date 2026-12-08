@@ -64,6 +64,7 @@ How a transaction runs (kernel `StepGapCoordinator`):
 The host records every step's duration, so a reply says how long steps stalled.
 """
 import collections
+import contextlib
 import itertools
 import math
 import os
@@ -126,6 +127,14 @@ RECAPTURE_CAPTURE_BUDGET_S = _env_seconds("RSIPOD_KERNEL_R1_CAPTURE_BUDGET", "30
 RPC_GRACE_S = _env_seconds("RSIPOD_KERNEL_RPC_GRACE", "2", zero_mode="keep")
 GAP_TIMEOUT_HEADROOM_S = 5.0
 PREPARE_TIMEOUT_S = 300.0
+DP_GATE_TIMEOUT_S = _env_seconds("RSIPOD_KERNEL_DP_GATE_TIMEOUT", "120", zero_mode="default")
+
+
+class GateAborted(RuntimeError):
+    """The DP client told this rank not to commit (a peer failed), or never opened the gate."""
+
+
+gate_path = core_hook.gate_path
 _HOST = []
 _Job = core_hook.LoopJob
 LateJob = core_hook.LateJob
@@ -289,6 +298,7 @@ class Host:
         self.core_side = Side("core", scope={"core": core})
         self._extends = itertools.count(1)
         self._explicit_phase2_deadline = False
+        self._gate = None                   # (txn, timeout): wait for the DP client before phase 2
         self.dp = parallel(core)
         self.workers = WorkerGroup(self, self.dp["expected"])
         self.co = RecaptureCoordinator(
@@ -393,7 +403,33 @@ class Host:
 
         return phase2_deadline_s, gap_timeout_s, explicit_phase2
 
+    def _wait_gate(self, txn, timeout):
+        """Phase 1 is done on this rank and the engine still steps. Say so, then wait until the
+        DP client has paused the engine and opens the gate (`go`), so that the pause holds only
+        the commit. `abort` (a peer failed its prepare) or no answer in `timeout` seconds
+        raises: the coordinator then aborts the prepared transaction, and nothing changed."""
+        prepared, go, abort = (gate_path(self.root, txn, w) for w in ("prepared", "go", "abort"))
+        os.makedirs(os.path.dirname(prepared), exist_ok=True)
+        open(prepared, "w").close()
+        deadline = time.monotonic() + timeout
+        try:
+            while True:
+                if os.path.exists(abort):
+                    raise GateAborted(f"{txn}: the DP client aborted this rank at its gate")
+                if os.path.exists(go):
+                    return
+                if time.monotonic() > deadline:
+                    raise GateAborted(f"{txn}: the DP client did not open the gate in {timeout} s")
+                time.sleep(0.001)
+        finally:
+            for path in (prepared, go, abort):
+                with contextlib.suppress(OSError):
+                    os.remove(path)
+
     def _in_gap(self, fn):
+        gate, self._gate = self._gate, None
+        if gate is not None:
+            self._wait_gate(*gate)
         try:
             return self.in_loop(fn, gap=True, timeout=self.gap_timeout)
         except LateJob as error:
@@ -404,11 +440,12 @@ class Host:
             )
             raise
 
-    def _extend(self, txn, sizes):
+    def _extend(self, txn, sizes, light_gc=False):
         """recapture_extend on every rank, in one gap job. If any rank fails, the ranks that
         captured drop that extend in the same gap, so every rank keeps replaying the same
         descriptors; a drop that fails poisons the host (ranks may replay different graphs)."""
-        payload = {"txn": txn, "sizes": sizes, "extend_id": f"{txn}/extend{next(self._extends)}"}
+        payload = {"txn": txn, "sizes": sizes, "extend_id": f"{txn}/extend{next(self._extends)}",
+                   "light_gc": bool(light_gc)}
         reply = self.workers.recapture_extend(payload)
         if reply.get("ok"):
             return reply
@@ -468,6 +505,10 @@ class Host:
                 f"{self.dp['dp_rank']} only; a change here would leave the other ranks on old "
                 "code. Send it with adapter.dp_client (all ranks, inside one engine pause)",
                 codes=["dp_fanout_required"], parallel=self.dp)
+        if op == "txn" and cmd.get("dp_gate"):
+            if not (cmd.get("plan") or {}).get("id"):
+                return F.not_ok("txn: dp_gate needs a plan id (the gate files are named after it)")
+            self._gate = (cmd["plan"]["id"], float(cmd.get("dp_gate_timeout_s") or DP_GATE_TIMEOUT_S))
         if op in simple:
             return simple[op]()
         if op == "pstatus":
@@ -481,7 +522,7 @@ class Host:
             if self.co.poison:
                 return F.not_ok("host poisoned: undo or respawn first", poison=self.co.poison)
             t0 = time.perf_counter()
-            return {**self._in_gap(lambda: self._extend(cmd["txn"], cmd.get("sizes"))), "seconds": round(time.perf_counter() - t0, 6)}
+            return {**self._in_gap(lambda: self._extend(cmd["txn"], cmd.get("sizes"), cmd.get("light_gc"))), "seconds": round(time.perf_counter() - t0, 6)}
         return F.not_ok(f"unknown op {op!r}")
 
     def handle(self, cmd):
@@ -497,6 +538,7 @@ class Host:
             r = F.not_ok(f"{op}: {type(e).__name__}: {e}", traceback=traceback.format_exc()[-2000:])
         finally:
             self._explicit_phase2_deadline = False
+            self._gate = None               # a transaction that failed its prepare never took it
         t1 = time.perf_counter()
         r["host"] = {"op": op, "seconds": round(t1 - t0, 6), "held_steps": self.held_steps - held0,
                      "steps_during": self.step_stats(t0, t1),

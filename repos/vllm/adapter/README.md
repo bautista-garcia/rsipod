@@ -25,9 +25,19 @@ needs one is a finding, not a silent swap.
   handles it between the same two steps.
 - **Per-rank replies.** A worker-group reply keeps every rank's own reply (`ranks`), so
   receipts carry each rank's code hashes and witness counts (`workers/rank<r>`). The group
-  expects a reply from every rank this engine core reaches; at data parallel >1 it also
-  expects the other DP groups, which it cannot reach, so a transaction there is refused with a
-  blocking `participant_missing` (DP>1 unsupported, said plainly).
+  expects a reply from every rank this engine core reaches.
+- **Data parallel (`dp_client.py`).** At DP > 1 every DP rank runs its own host on its own
+  channel folder (`<dir>`, `<dir>/dp<k>`); a host changes its own rank only and refuses a
+  mutating op sent to it alone (`dp_fanout_required`). The client makes one change atomic
+  across ranks: every rank prepares while the engine serves and then waits at a gate
+  (`gate/<txn>.prepared`); the client pauses the engine (`/pause?mode=keep`), opens the gates
+  (`.go`), and every rank commits inside that one pause; a rank that fails undoes the others
+  before the resume. A rank that fails its prepare aborts the others at their gates with no
+  pause at all, and so does an engine that does not pause in `pause_timeout`. A graph rebuild
+  commits with an empty capture (steps run eager on the new code) and the graphs are captured
+  after it in slices, one short pause each, largest sizes first; slices grow while a pause
+  stays under `capture_slice_s`, and all but the last run with the collector off
+  (`light_gc`: vLLM's gc freeze is two full collections per capture call).
 - **Never raise across the RPC** (`worker_ext.Endpoint`). A method that raises on one rank
   leaves the other ranks' replies queued in the executor, and every later call reads the reply
   of the call before it. Every call returns an ok-dict tagged with role, rank and pid.
@@ -207,4 +217,4 @@ each rank with its own copy of the toy engine.
 
 ## Not here yet
 
-- Unbatched (DBO) and encoder CUDA graphs; recompiles (`torch.compile`) and R6; `DP > 1`; pipeline parallel.
+- Unbatched (DBO) and encoder CUDA graphs; recompiles (`torch.compile`) and R6; pipeline parallel; DP ranks on more than one node.
