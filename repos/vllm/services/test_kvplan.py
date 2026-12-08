@@ -74,6 +74,34 @@ def test_plan_round_trip_skips_the_profile_run(plan_dir, caplog):
     assert [e["event"] for e in _events(caplog, False)] == ["measured", "reused"]
 
 
+def test_a_plugin_record_of_the_profile_run_is_stored_and_filled_again(plan_dir, caplog, monkeypatch):
+    """Input: a plugin wraps the profile run and leaves a record in a module dict that a later
+    start-up step requires; RSIPOD_KVPLAN_MARKS names that dict. A plan recorded before the
+    variable was set exists. Action: three starts. Expect: start 1 profiles again (finding
+    "kvplan_no_marks") and stores the record; start 2, in a new process (empty dict), skips the
+    profile run and the dict holds the record again. Before: a reused plan left the dict empty
+    and the later step refused the start."""
+    caplog.set_level(logging.INFO, logger="vllm.rsipod.kvplan")
+    plugin = types.ModuleType("fake_plugin_staging"); plugin._RESERVED = {}
+    monkeypatch.setitem(sys.modules, "fake_plugin_staging", plugin)
+
+    class Worker(FakeWorker):
+        def determine_available_memory(self):
+            plugin._RESERVED.update(one_block_bytes=7, total_bytes=252)     # the plugin's wrapper
+            return FakeWorker.determine_available_memory(self)
+    P = type("P", (Worker,), {"determine_available_memory": kvplan.wrap(Worker.determine_available_memory)})
+    assert Planned().determine_available_memory() == 90 * GiB               # a plan without marks
+    monkeypatch.setenv("RSIPOD_KVPLAN_MARKS", "fake_plugin_staging:_RESERVED")
+    assert P().determine_available_memory() == 90 * GiB and FakeWorker.profiles == 2
+    rec = json.loads(next(plan_dir.glob("*.json")).read_text())
+    assert rec["marks"] == {"fake_plugin_staging:_RESERVED": {"one_block_bytes": 7, "total_bytes": 252}}
+    plugin._RESERVED.clear()                                                # a new process
+    assert P().determine_available_memory() == 90 * GiB and FakeWorker.profiles == 2
+    assert plugin._RESERVED == {"one_block_bytes": 7, "total_bytes": 252}
+    assert [e["event"] for e in _events(caplog, True)] == ["kvplan_no_marks"]
+    assert [e["event"] for e in _events(caplog, False)] == ["measured", "measured", "reused"]
+
+
 def test_plan_of_another_config_is_a_finding_and_the_profile_runs(plan_dir, caplog):
     """Input: a plan measured for config c1; a start with config c2, then one with c1 but less
     free GPU memory than when measured. Expect: c2 profiles, logs a kvplan_mismatch finding
