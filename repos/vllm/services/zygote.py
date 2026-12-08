@@ -66,7 +66,8 @@ MARKER_MEMBERS_DIR = ".members"
 CHILD_IMPORTS_ENV = "RSIPOD_ZYGOTE_CHILD_IMPORTS"
 VOLATILE = {"_", "PWD", "OLDPWD", "SHLVL", "RSIPOD_PROF_DIR", "RSIPOD_PROF_T0",
             MARKER_ENV,   # engine.py: one live-agent folder per launch
-            "RSIPOD_KERNEL_DIR", CHILD_IMPORTS_ENV}
+            "RSIPOD_KERNEL_DIR", CHILD_IMPORTS_ENV,
+            "RSIPOD_HOST_TABLES_DIR"}   # weights_patch.py reads it at each call, never at import
 VOLATILE_PREFIXES = ("RAY_",)
 
 # What `vllm serve` imports before it parses its arguments (vllm/entrypoints/cli/main.py), and

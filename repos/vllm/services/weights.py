@@ -29,6 +29,10 @@ Contract:
   socket 6 more ("_draft"); the check counts the longest.
 - start() stops the daemon it started (its session) when the daemon does not get ready: a
   failed or timed-out daemon never stays behind holding GPU memory.
+- start() gives the daemon a folder for host tables (weights_patch.py): a model's tables in
+  host memory stay there while the daemon lives, and engines map them (no copy). start()
+  clears that folder first and when the daemon does not get ready; after you stop a daemon,
+  the next start() on the same socket dir (or `weights_patch.clear`) frees them.
 - loader_config() turns the disk fallback off: an engine that asked for resident weights
   either maps them or fails at load; it never reads the checkpoint silently.
 
@@ -39,6 +43,7 @@ import argparse, hashlib, json, os, re, socket, subprocess, sys, tempfile, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import corelab  # noqa: F401,E402  (core on sys.path)
 from rsipod import harness, proc  # noqa: E402
+import weights_patch  # noqa: E402
 
 READY = re.compile(r"Weight cache daemon READY")
 MAX_SOCK_PATH = 107     # Linux sun_path is 108 bytes with the trailing NUL
@@ -205,10 +210,19 @@ def start(a, extra):
     if finding:
         return {"pid": None, "cmd": cmd, "ready": False, "error": finding["observed"],
                 "seconds": 0.0, "finding": finding}
-    p = corelab.spawn_logged(cmd, a.log)
-    r = {"pid": p.pid, "cmd": cmd, **wait_ready(a.log, p.pid, a.timeout)}
+    # Host tables (weights_patch.py): the daemon keeps them in its own /dev/shm folder and
+    # engines map them from there. A folder left by an earlier daemon is stale: clear it.
+    tables = weights_patch.tables_dir(a.socket_dir)
+    weights_patch.clear(tables)
+    env = dict(os.environ)
+    env[weights_patch.ENV] = tables
+    site = os.path.join(os.path.dirname(os.path.abspath(__file__)), "live_site")
+    env["PYTHONPATH"] = os.pathsep.join([site] + [x for x in (env.get("PYTHONPATH") or "").split(os.pathsep) if x and x != site])
+    p = corelab.spawn_logged(cmd, a.log, env=env)
+    r = {"pid": p.pid, "cmd": cmd, "host_tables_dir": tables, **wait_ready(a.log, p.pid, a.timeout)}
     if not r["ready"]:
         r["stopped"] = stop(p)
+        weights_patch.clear(tables)
     return r
 
 
