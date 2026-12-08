@@ -114,7 +114,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import corelab  # noqa: F401,E402  (core on sys.path)
-import kvplan, live_reconfig, vllm_args, weights, zygote  # noqa: E402
+import kvplan, live_reconfig, vllm_args, weights, weights_patch, zygote  # noqa: E402
 import forksafe  # noqa: E402
 from rsipod import harness, ipc, proc  # noqa: E402  (stdlib only)
 from rsipod.warm import (  # noqa: E402  (stdlib only)
@@ -200,6 +200,11 @@ def engine_env(a, base=None):
     env["RSIPOD_LIVE_RECONFIG_DIR"] = a.live_dir
     paths = [p for p in (env.get("PYTHONPATH") or "").split(os.pathsep) if p and p != LIVE_SITE]
     env["PYTHONPATH"] = os.pathsep.join([LIVE_SITE] + paths)
+    if getattr(a, "weights", False) or getattr(a, "weights_backend", "") == "ipc_cache":
+        # Host tables of the weight cache daemon (weights_patch.py): the same folder the
+        # daemon of this socket dir was given by weights.py.
+        env[weights_patch.ENV] = weights_patch.tables_dir(
+            getattr(a, "weights_socket_dir", "") or weights.default_socket_dir())
     if a.kvplan is not None:
         # KVPlanWorker is imported by name in every worker: this folder goes on the path.
         here = str(Path(__file__).resolve().parent)
